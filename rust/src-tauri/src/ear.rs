@@ -111,6 +111,30 @@ fn crc16(data: &[u8]) -> u16 {
     crc
 }
 
+// CMF Buds (B168) return the CRC of the payload on these reads. Keep the
+// regular full-frame check first. The header is outside the payload CRC,
+// so only accept recognized replies with a matching payload layout.
+fn cmf_buds_reply(cmd: u16, p: &[u8]) -> bool {
+    match cmd {
+        0x4007 => p.first().is_some_and(|&count| {
+            // With one bud online, B168 still reports a count of two.
+            let one_bud = matches!(p, [2, 2 | 3, _]);
+            (one_bud || ((1..=3).contains(&count) && p.len() == 1 + 2 * count as usize))
+                && p[1..].chunks_exact(2).all(|v| (2..=4).contains(&v[0]) && v[1] & 0x7f <= 100)
+        }),
+        0x4018 => p.first().is_some_and(|&count| {
+            count > 0 && p.len() == 1 + 4 * count as usize
+                && p[1..].chunks_exact(4).all(|r| matches!(r[0], 2 | 3))
+        }),
+        0x401E => matches!(p, [2, _, _, 1, _, _]),
+        0x404E => p.len() == 2,
+        0x400E => p.len() == 5,
+        0x4041 | 0x4027 | 0x401F => p.len() == 1,
+        0x4042 => (1..=32).contains(&p.len()) && p.iter().all(u8::is_ascii_graphic),
+        _ => false,
+    }
+}
+
 /// The Windows display language as a short code, e.g. "pt".
 fn windows_language() -> &'static str {
     match unsafe { GetUserDefaultUILanguage() } & 0x3FF {
@@ -647,9 +671,17 @@ impl Ear {
             if buf.len() < n {
                 return;
             }
-            if with_crc && crc16(&buf[..n - 2]) != u16::from_le_bytes([buf[n - 2], buf[n - 1]]) {
-                buf.remove(0);
-                continue;
+            if with_crc {
+                let expected = u16::from_le_bytes([buf[n - 2], buf[n - 1]]);
+                let cmd = u16::from_le_bytes([buf[3], buf[4]]);
+                let payload = &buf[8..n - 2];
+                if crc16(&buf[..n - 2]) != expected
+                    && !(cmf_buds_reply(cmd, payload) && crc16(payload) == expected
+                        && self.base().as_deref() == Some("B168"))
+                {
+                    buf.remove(0);
+                    continue;
+                }
             }
             let frame: Vec<u8> = buf.drain(..n).collect();
             self.parse(frame[3] as u16 | (frame[4] as u16) << 8, &frame[8..8 + plen]);
@@ -686,7 +718,13 @@ impl Ear {
                 (self.on_change)(Change::Battery);
             }
             0x401E | 0xE003 if p.len() > 1 => {
-                let mode = ANC_MODES.iter().find(|m| m.0 == p[1]).map_or("unknown", |m| m.1);
+                // B168 replies put the mode changed by SET_ANC (group 1)
+                // in the second record. Group 2 stays at 1 even in Off.
+                let value = match p {
+                    [2, _, _, 1, mode, _] if cmd == 0x401E && self.base().as_deref() == Some("B168") => *mode,
+                    _ => p[1],
+                };
+                let mode = ANC_MODES.iter().find(|m| m.0 == value).map_or("unknown", |m| m.1);
                 self.set("anc", json!(mode));
                 (self.on_change)(Change::Anc);
             }
@@ -980,5 +1018,120 @@ pub fn init_winsock() {
     unsafe {
         let mut data: WSADATA = zeroed();
         WSAStartup(0x0202, &mut data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(name: &str) -> Arc<Ear> {
+        let ear = Ear::new(PathBuf::new(), Box::new(|_| {}));
+        ear.cfg.lock().unwrap().name = Some(name.into());
+        ear
+    }
+
+    fn reply(cmd: u16, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0x55, 0x60, 1, cmd as u8, (cmd >> 8) as u8, payload.len() as u8, 0, 1];
+        frame.extend_from_slice(payload);
+        frame.extend_from_slice(&crc16(payload).to_le_bytes());
+        frame
+    }
+
+    #[test]
+    fn cmf_buds_read_both_gesture_sets_across_chunks() {
+        let ear = device("CMF Buds");
+        let gestures = [
+            8, 2, 1, 2, 2, 2, 1, 3, 9, 2, 1, 7, 20, 2, 1, 9, 11,
+            3, 1, 2, 2, 3, 1, 3, 9, 3, 1, 7, 20, 3, 1, 9, 11,
+        ];
+        let mut pending = vec![];
+        let packet = reply(0x4018, &gestures);
+        let (start, end) = packet.split_at(packet.len() - 1);
+        ear.handle_stream(&mut pending, start);
+        assert_eq!(ear.get("gestures"), None);
+        ear.handle_stream(&mut pending, end);
+        let assignments = json!({"1_2": 2, "1_3": 9, "1_7": 20, "1_9": 11});
+        assert_eq!(ear.get("gestures"), Some(json!({"left": assignments, "right": assignments})));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn cmf_buds_read_multiple_responses_together() {
+        let ear = device("CMF Buds");
+        let frames = [
+            reply(0x4007, &[2, 2, 50, 3, 50]),
+            reply(0x4042, b"1.0.5.050"),
+            reply(0x401E, &[2, 1, 0, 1, 5, 0]),
+            reply(0x404E, &[1, 10]),
+            reply(0x400E, &[2, 1, 1, 2, 0]),
+            reply(0x401F, &[0]),
+            reply(0x4041, &[2]),
+            reply(0x4027, &[1]),
+        ].concat();
+        ear.handle_stream(&mut vec![], &frames);
+        assert_eq!(ear.get("battery").unwrap()["left"]["level"], 50);
+        assert_eq!(ear.get("firmware"), Some(json!("1.0.5.050")));
+        assert_eq!(ear.get("anc"), Some(json!("off")));
+        assert_eq!(ear.get("bass"), Some(json!({"enabled": true, "level": 5})));
+        assert_eq!(ear.get("inear"), Some(json!(true)));
+        assert_eq!(ear.get("eq"), Some(json!(0)));
+        assert_eq!(ear.get("latency"), Some(json!(false)));
+        assert_eq!(ear.get("dual"), Some(json!(true)));
+    }
+
+    #[test]
+    fn cmf_buds_report_the_active_noise_mode_in_group_one() {
+        let ear = device("CMF Buds");
+        for (code, name) in [(1, "nc_high"), (5, "off"), (7, "transparency")] {
+            ear.handle_stream(&mut vec![], &reply(0x401E, &[2, 1, 0, 1, code, 0]));
+            assert_eq!(ear.get("anc"), Some(json!(name)));
+        }
+        ear.handle_stream(&mut vec![], &[0x55, 0, 1, 3, 0xE0, 3, 0, 0, 1, 5, 0]);
+        assert_eq!(ear.get("anc"), Some(json!("off")));
+    }
+
+    #[test]
+    fn cmf_buds_only_show_the_battery_that_replied() {
+        let ear = device("CMF Buds");
+        ear.handle_stream(&mut vec![], &reply(0x4007, &[2, 2, 30]));
+        assert_eq!(ear.get("battery"), Some(json!({"left": {"charging": false, "level": 30}})));
+    }
+
+    #[test]
+    fn other_models_still_require_full_frame_crc() {
+        for name in ["Nothing Ear", "CMF Buds Pro", "Unknown"] {
+            let ear = device(name);
+            ear.handle_stream(&mut vec![], &reply(0x4041, &[1]));
+            assert_eq!(ear.get("latency"), None);
+            ear.handle_stream(&mut vec![], &ear.packet(0x4041, &[1]));
+            assert_eq!(ear.get("latency"), Some(json!(true)));
+        }
+    }
+
+    #[test]
+    fn reject_damaged_or_unrecognized_cmf_replies_and_resync() {
+        let ear = device("CMF Buds");
+        let mut bad = reply(0x4041, &[1]);
+        bad[8] = 2;
+        let data = [
+            bad,
+            reply(0x4018, &[2, 2, 1, 3, 9]), // missing a record
+            reply(0x4007, &[1, 2, 127]),     // impossible battery level
+            reply(0x4029, &[1]),             // no B168 checksum exception for codecs
+            ear.packet(0x4027, &[1]),
+        ].concat();
+        ear.handle_stream(&mut vec![], &data);
+        for key in ["latency", "gestures", "battery", "codec"] {
+            assert_eq!(ear.get(key), None);
+        }
+        assert_eq!(ear.get("dual"), Some(json!(true)));
+    }
+
+    #[test]
+    fn unsolicited_battery_push_does_not_need_a_checksum() {
+        let ear = device("CMF Buds");
+        ear.handle_stream(&mut vec![], &[0x55, 0, 1, 1, 0xE0, 3, 0, 0, 1, 3, 80]);
+        assert_eq!(ear.get("battery").unwrap()["right"]["level"], 80);
     }
 }
