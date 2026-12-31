@@ -198,6 +198,7 @@
   ::view-transition-old(root) { z-index: 2; mask-image: var(--dissolve); mask-size: 100% 100%; -webkit-mask-image: var(--dissolve); -webkit-mask-size: 100% 100%; }
   @keyframes dissolve-hold { from { opacity: 1; } to { opacity: 1; } }
 </style>
+<link rel="stylesheet" href="tray/settings.css">
 </head>
 <body>
 <header data-tauri-drag-region>
@@ -296,12 +297,31 @@
     <div class="row first"><div class="t" data-i18n="autostart"></div><label class="tog"><input type="checkbox" id="autostart"><span></span></label></div>
     <div class="row"><div class="t" data-i18n="notifications"></div><label class="tog"><input type="checkbox" id="notifications"><span></span></label></div>
     <div class="row"><div class="t" data-i18n="oled"></div><label class="tog"><input type="checkbox" id="oled"><span></span></label></div>
+    <button class="row" id="tray-open" aria-haspopup="dialog" aria-controls="tray-picker" disabled>
+      <span data-i18n="tray_icon"></span>
+      <span class="tray-current"><span class="tray-sample"><canvas width="16" height="16"></canvas></span><span id="tray-label"></span><img src="tray/chevron.svg" alt=""></span>
+    </button>
     <div class="row"><div class="t" data-i18n="language"></div><select id="language"></select></div>
   </section>
 
   <footer class="mono"><span id="fw">FW --</span><a id="quit" data-i18n="quit"></a></footer>
 </main>
 
+<dialog id="tray-picker" aria-labelledby="tray-title">
+  <header>
+    <button class="wbtn" id="tray-back" data-i18n-title="tray_back" autofocus><img src="tray/back.svg" alt=""></button>
+    <h1 id="tray-title" class="dot" data-i18n="tray_icon"></h1>
+    <span class="tray-sample"><canvas width="16" height="16"></canvas></span>
+    <button class="wbtn" id="tray-reset" data-i18n="tray_reset"></button>
+    <button class="wbtn" id="tray-theme" data-i18n-title="oled"><img src="tray/theme.svg" alt=""></button>
+  </header>
+  <div id="tray-options"></div>
+  <div class="card" id="tray-types">
+    <h2 class="mono"><span data-i18n="tray_type"></span><b></b></h2>
+    <div class="anc"></div>
+  </div>
+</dialog>
+<script src="tray/settings.js"></script>
 <script>
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -423,11 +443,12 @@ function applyTheme(t) {
   if (t === "oled") document.documentElement.dataset.theme = "oled";
   else delete document.documentElement.dataset.theme;
   $("#oled").checked = t === "oled";
+  $("#tray-theme").setAttribute("aria-pressed", t === "oled");
   try { localStorage.setItem("theme", t); } catch (e) {}
 }
 let theme = document.documentElement.dataset.theme === "oled" ? "oled" : "light";
 applyTheme(theme);
-function setTheme(t) { theme = t; applyTheme(t); themeBusy = Date.now(); api.set_option("theme", t); }
+function setTheme(t) { theme = t; applyTheme(t); themeBusy = Date.now(); api.set_option("theme", t); tray.updatePreview(); }
 let themeBusy = 0;
 
 /* ---------- backend bridge ---------- */
@@ -448,6 +469,7 @@ function demoApi() {
   if (q.get("theme")) DEMO.theme = q.get("theme");
   if (q.get("name")) DEMO.name = q.get("name");
   if (q.get("lang")) DEMO.lang = q.get("lang");
+  if (q.get("single") === "1") DEMO.caps.single = true;
   return { get_state: async () => DEMO, action: async () => ({}),
            set_option: async (k, v) => { DEMO[k] = v; if (k === "language") DEMO.lang = v === "auto" ? "en" : v; return true; },
            open_bluetooth_settings: async () => {}, hide: async () => {}, quit: async () => {} };
@@ -473,6 +495,7 @@ function applyLang(code) {
 }
 
 let state = {}, gSide = "left", busy = 0, ringing = {};
+const tray = initTrayPicker();
 const act = body => { busy = Date.now(); return api.action(body); };
 
 const OP_LABELS = { 1: "a_none", 2: "a_play", 3: "a_answer", 8: "a_prev", 9: "a_next", 10: "a_noise_all", 11: "a_voice", 17: "a_latency",
@@ -671,6 +694,7 @@ function paint(snap) {
   if (snap.theme && snap.theme !== theme && Date.now() - themeBusy > 2000) { theme = snap.theme; applyTheme(theme); }
   state = snap.state || {};
   const bat = on ? (state.battery || {}) : {};
+  tray.sync(snap.tray_style, !!caps.single, bat);
   renderDev("left", bat.left); renderDev("right", bat.right); renderDev("single", bat.single);
   if (bat.case) renderDev("case", bat.case);
   else renderDev("case", snap.case_last, !!snap.case_last);
@@ -779,7 +803,7 @@ $("#language").onchange = e => { api.set_option("language", e.target.value); e.t
 $("#bt-open").onclick = () => api.open_bluetooth_settings();
 $("#quit").onclick = () => api.quit();
 $("#close").onclick = () => api.hide();
-document.addEventListener("keydown", e => { if (e.key === "Escape") api.hide(); });
+document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("#tray-picker").open) api.hide(); });
 
 const i18nReady = fetch("i18n.json").then(r => r.json()).then(data => { I18N = data; });
 async function start(a) {
@@ -794,6 +818,7 @@ if (window.__TAURI__) {  // Rust build
   const call = window.__TAURI__.core.invoke;
   start({ get_state: () => call("get_state"), action: body => call("action", { body }),
           set_option: (key, value) => call("set_option", { key, value }),
+          tray_preview: (style, light) => call("tray_preview", { style, light }),
           open_bluetooth_settings: () => call("open_bluetooth_settings"),
           hide: () => call("hide_window"), quit: () => call("quit") });
 } else {  // a plain browser falls back to sample data, for design previews
