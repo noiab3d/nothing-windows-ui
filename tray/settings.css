@@ -1,0 +1,62 @@
+#tray-open {
+  width: 100%; height: 40px; padding: 0; background: none; font: inherit; color: inherit;
+  border: 0; border-top: 1px dashed var(--line); cursor: pointer;
+}
+.tray-current { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--ink2); }
+.tray-current img { transform: rotate(-90deg); margin: 0 -1.5px; }
+#tray-open:hover .tray-current { color: var(--ink); }
+#tray-picker {
+  position: fixed; inset: auto 0 0; margin: 0; width: 100%; max-width: none; max-height: 100%;
+  padding: 0 10px 12px; border: 0; border-radius: 18px 18px 0 0; overflow: hidden;
+  background: var(--bg) radial-gradient(var(--grid) 1px, transparent 1.3px) 0 0 / 12px 12px;
+  color: var(--ink); box-shadow: 0 -6px 28px #0002;
+}
+#tray-picker[open] { display: flex; flex-direction: column; }
+#tray-picker::backdrop { background: #0004; backdrop-filter: blur(1.2px); }
+:root[data-theme="oled"] #tray-picker { box-shadow: inset 0 1px var(--off); }
+:root[data-theme="oled"] #tray-picker::backdrop { background: #0008; }
+:root[data-theme="oled"] #tray-picker img { filter: invert(1); }
+#tray-picker header { height: 50px; padding: 0 6px 0 0; margin: 0 -2px; justify-content: flex-start; gap: 3px; }
+#tray-picker h1 { text-transform: uppercase; line-height: 28px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#tray-back { width: 28px; height: 30px; }
+#tray-back img { transform: rotate(90deg); }
+#tray-picker header .tray-sample { margin: 0 6px; }
+#tray-reset { margin-left: auto; font: inherit; font-size: 12px; font-weight: 500; color: var(--ink2); width: auto; min-width: 48px; height: 28px; }
+#tray-options { overflow-y: auto; scrollbar-width: thin; }
+#tray-picker .card { padding: 12px 14px; }
+#tray-picker h2 { height: 14px; line-height: 14px; }
+#tray-picker #tray-types { flex: none; margin: 0; padding-block: 11px; }
+#tray-types .mono { letter-spacing: .06em; line-height: 12px; }
+#tray-types h2.mono { letter-spacing: .12em; }
+#tray-types button { min-width: 0; }
+#tray-types button .mono { white-space: nowrap; }
+#tray-types .sel .ic { color: var(--inv); }
+.tray-row { display: flex; gap: 5px; }
+.tray-row + .tray-row { margin-top: 5px; }
+.tray-row .chip {
+  flex: 1; min-width: 0; height: 44px; padding: 0; position: relative; flex-direction: column;
+  align-items: center; justify-content: center; gap: 4px; font-size: 10.5px; line-height: 14px;
+}
+.tray-row .chip.sel::after {
+  content: ""; width: 5px; height: 5px; border-radius: 50%; position: absolute;
+  top: 6px; right: 6px; background: var(--red);
+}
+.tray-row:only-of-type .chip { height: 93px; gap: 10px; font-size: 12px; line-height: 16px; }
+#tray-picker button:focus-visible, #tray-open:focus-visible { outline: 2px solid var(--red); outline-offset: -2px; }
+
+/* Light and dark alpha masks from the same Rust renderer, in tray_icon::index order. */
+.tray-sample {
+  --size: 16px; display: block; flex: none; width: var(--size); height: var(--size);
+  color: var(--ink); pointer-events: none;
+}
+.tray-sample:not(.live) {
+  background-color: currentColor;
+  mask: url(samples.png) var(--column, 0%) calc(-1 * var(--index) * var(--size)) / 200% auto no-repeat;
+}
+.tray-sample canvas { display: block; }
+.tray-sample:not(.live) canvas { display: none; }
+#tray-types .tray-sample { --size: 22px; }
+.tray-row:only-of-type .tray-sample { --size: 32px; }
+.sel .tray-sample { color: var(--inv); --column: 100%; }
+:root[data-theme="oled"] .tray-sample { --column: 100%; }
+:root[data-theme="oled"] .sel .tray-sample { --column: 0%; }

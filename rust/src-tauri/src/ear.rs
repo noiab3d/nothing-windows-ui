@@ -139,6 +139,7 @@ pub struct Config {
     pub autostart: Option<bool>,
     pub notifications: Option<bool>,
     pub theme: Option<String>,
+    pub tray_style: Option<String>,
     pub language: Option<String>,
     pub low_latency: bool,
     pub case_last: Option<CaseLast>,
@@ -969,6 +970,7 @@ impl Ear {
             "caps": caps,
             "lang": lang,
             "language": cfg.language.clone().unwrap_or_else(|| "auto".into()),
+            "tray_style": crate::tray_icon::effective(cfg.tray_style.as_deref(), caps["single"] == true),
             "notifications": cfg.notifications.unwrap_or(true),
             "theme": cfg.theme.clone().unwrap_or_else(|| "light".into()),
         })

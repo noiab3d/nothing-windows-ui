@@ -9,3 +9,4 @@ fs.mkdirSync(ui);
 fs.copyFileSync(path.join(root, "ui.html"), path.join(ui, "index.html"));
 fs.copyFileSync(path.join(root, "i18n.json"), path.join(ui, "i18n.json"));
 fs.cpSync(path.join(root, "fonts"), path.join(ui, "fonts"), { recursive: true });
+fs.cpSync(path.join(root, "tray"), path.join(ui, "tray"), { recursive: true });

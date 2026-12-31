@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ear;
+mod tray_icon;
 
 use std::collections::HashSet;
 use std::mem::size_of;
@@ -23,10 +24,12 @@ use tauri_plugin_notification::NotificationExt;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 use windows::core::w;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, SetWindowPos, SystemParametersInfoW,
-    GA_ROOTOWNER, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL,
+    FindWindowW, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, SetWindowPos,
+    SystemParametersInfoW,
+    GA_ROOTOWNER, SM_CXSMICON, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
@@ -106,41 +109,58 @@ fn dot(px: &mut [u8], cx: f32, cy: f32, r: f32, c: [u8; 4]) {
     }
 }
 
-/// 64px icon: battery % as dot-matrix digits, or a dotted ring when disconnected.
-fn make_icon(level: Option<u8>, charging: bool) -> Image<'static> {
-    let v = if taskbar_is_light() { 20 } else { 245 };
-    let (fg, dim) = ([v, v, v, 255], [v, v, v, 90]);
-    let mut px = vec![0u8; 64 * 64 * 4];
-    match level {
-        None => {
-            for i in 0..12 {
-                let a = i as f32 * std::f32::consts::PI / 6.0;
-                dot(&mut px, 32.0 + 22.0 * a.cos(), 32.0 + 22.0 * a.sin(), 4.0, dim);
-            }
-            dot(&mut px, 32.0, 32.0, 7.0, RED);
+// The flyout can be on a different monitor from the notification area.
+fn taskbar_dpi() -> u32 {
+    unsafe { FindWindowW(w!("Shell_TrayWnd"), None).map(|hwnd| GetDpiForWindow(hwnd)).unwrap_or(0) }
+}
+
+// Explorer's display settings can change while the flyout is hidden.
+fn watch_taskbar_appearance(app: AppHandle, mut previous: (u32, bool)) {
+    loop {
+        sleep(std::time::Duration::from_millis(500));
+        let current = (taskbar_dpi(), taskbar_is_light());
+        if current == previous || current.0 == 0 {
+            continue;
         }
-        Some(level) => {
-            let shown = level.min(99) as usize;
-            let (tens, ones) = (shown / 10, shown % 10);
-            let (cell, ox, oy) = (9.0f32, 1.0f32, 9.0f32);
-            for (col, digit) in [(0, (tens > 0).then_some(tens)), (1, Some(ones))] {
-                let Some(digit) = digit else { continue };
-                for (r, row) in DIGITS[digit].iter().enumerate() {
-                    for (c, bit) in row.chars().enumerate() {
-                        if bit == '1' {
-                            let x = ox + (col * 4 + c) as f32 * cell + 4.0;
-                            let y = oy + r as f32 * cell + 4.0;
-                            dot(&mut px, x, y, 4.2, fg);
-                        }
-                    }
-                }
+
+        let handle = app.clone();
+        if app.run_on_main_thread(move || {
+            if let Some(ctx) = handle.try_state::<Arc<Ctx>>() {
+                refresh_tray(&handle, &ctx);
             }
-            if charging || level <= 15 {
-                dot(&mut px, 57.5, 5.5, 6.0, RED);
-            }
+        }).is_err() {
+            return;
         }
+        previous = current;
     }
-    Image::new_owned(px, 64, 64)
+}
+
+fn tray_image(pixels: Vec<u8>) -> Image<'static> {
+    let dpi = taskbar_dpi();
+    let size = unsafe {
+        if dpi == 0 {
+            GetSystemMetrics(SM_CXSMICON)
+        } else {
+            GetSystemMetricsForDpi(SM_CXSMICON, dpi)
+        }
+    };
+    // Keep the original artwork if the metric is unavailable or larger than the source.
+    if !(1..64).contains(&size) {
+        return Image::new_owned(pixels, 64, 64);
+    }
+    Image::new_owned(tray_icon::resolve(&pixels, size as usize), size as u32, size as u32)
+}
+
+/// The original no-data icon is shared by all styles.
+fn disconnected_icon() -> Image<'static> {
+    let v = if taskbar_is_light() { 20 } else { 245 };
+    let mut px = vec![0u8; 64 * 64 * 4];
+    for i in 0..12 {
+        let a = i as f32 * std::f32::consts::PI / 6.0;
+        dot(&mut px, 32.0 + 22.0 * a.cos(), 32.0 + 22.0 * a.sin(), 4.0, [v, v, v, 90]);
+    }
+    dot(&mut px, 32.0, 32.0, 7.0, RED);
+    tray_image(px)
 }
 
 // --- app ----------------------------------------------------------------------
@@ -228,14 +248,34 @@ fn on_change(app: &AppHandle, change: Change) {
     refresh_tray(app, &ctx);
 }
 
+fn tray_pixels(bat: &Value, style: Option<&str>, light: bool) -> Option<Vec<u8>> {
+    let side = |name: &str| bat[name]["level"].as_u64().map(|level| level.min(100) as u8);
+    let left = side("left").or_else(|| side("single"));
+    let right = side("right");
+    left.or(right)?;
+    let charging = ["left", "right", "single"].into_iter().any(|k| bat[k]["charging"] == true);
+    let key = tray_icon::effective(style, bat.get("single").is_some());
+    let id = tray_icon::index(key)?;
+    Some(tray_icon::render(id, left, right, charging, light))
+}
+
+// The panel and the Windows taskbar can have opposite themes.
+#[tauri::command]
+fn tray_preview(ctx: State<'_, Arc<Ctx>>, style: String, light: bool) -> tauri::ipc::Response {
+    let pixels = tray_pixels(&battery_levels(&ctx.ear), Some(&style), light);
+    tauri::ipc::Response::new(pixels.map(|p| tray_icon::resolve(&p, 16)).unwrap_or_default())
+}
+
 fn refresh_tray(app: &AppHandle, ctx: &Ctx) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else { return };
     let ear = &ctx.ear;
     let bat = battery_levels(ear);
-    let buds: Vec<&Value> = ["left", "right", "single"].iter().filter_map(|k| bat.get(*k)).collect();
-    let low = buds.iter().filter_map(|b| b["level"].as_u64()).min();
-    let charging = buds.iter().any(|b| b["charging"] == true);
-    let _ = tray.set_icon(Some(make_icon(low.map(|l| l as u8), charging)));
+    let style = ear.cfg.lock().unwrap().tray_style.clone();
+    let icon = match tray_pixels(&bat, style.as_deref(), taskbar_is_light()) {
+        Some(pixels) => tray_image(pixels),
+        None => disconnected_icon(),
+    };
+    let _ = tray.set_icon(Some(icon));
     let _ = tray.set_tooltip(Some(format!("{}\n{}", ear.display_name(), status_line(ear))));
     let key = format!("{}|{}|{}|{}|{}", status_line(ear), ear.status(), ear.get("anc").unwrap_or(Value::Null), get_autostart(), ear.capabilities()["levels"]);
     let mut last = ctx.menu_key.lock().unwrap();
@@ -436,6 +476,9 @@ fn set_option(app: AppHandle, ctx: State<'_, Arc<Ctx>>, key: String, value: Valu
                 set_autostart(on);
                 cfg.autostart = Some(on);
             }
+            "tray_style" if value.as_str().and_then(tray_icon::index).is_some() => {
+                cfg.tray_style = value.as_str().map(String::from);
+            }
             "notifications" => cfg.notifications = value.as_bool(),
             "theme" if value == "light" || value == "oled" => cfg.theme = value.as_str().map(String::from),
             "language" => cfg.language = value.as_str().map(String::from),
@@ -459,7 +502,7 @@ fn quit(app: AppHandle, ctx: State<'_, Arc<Ctx>>) {
 
 fn build_tray(app: &AppHandle, ear: &Ear) -> tauri::Result<TrayIcon> {
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(make_icon(None, false))
+        .icon(disconnected_icon())
         .tooltip(APP_NAME)
         .menu(&build_menu(app, ear)?)
         .show_menu_on_left_click(false)
@@ -512,7 +555,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show(app)))
         .plugin(tauri_plugin_notification::init())
-        .invoke_handler(tauri::generate_handler![get_state, action, set_option, open_bluetooth_settings, hide_window, quit])
+        .invoke_handler(tauri::generate_handler![get_state, action, set_option, tray_preview, open_bluetooth_settings, hide_window, quit])
         .on_window_event(|window, event| {
             // Closing the window only hides it; the app keeps running in the tray.
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -559,6 +602,9 @@ fn main() {
                 }
             }
             spawn(move || ear.run());
+            let appearance = (taskbar_dpi(), taskbar_is_light());
+            let tray_handle = handle.clone();
+            spawn(move || watch_taskbar_appearance(tray_handle, appearance));
             let focus_handle = handle.clone();
             spawn(move || watch_focus(focus_handle));
             if !start_hidden {
@@ -569,4 +615,48 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to start")
         .run(|_, _| {});
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_uses_both_levels_and_ignores_the_case() {
+        let bat = json!({"left":{"level":65},"right":{"level":80},"case":{"level":1,"charging":true}});
+        for light in [true, false] {
+            let expected = |key: &str| tray_icon::render(tray_icon::index(key).unwrap(), Some(65), Some(80), false, light);
+            assert_eq!(tray_pixels(&bat, None, light).unwrap(), expected("ring"));
+            for key in ["dual_bars", "buds_dual", "classic_dual", "battery_numeric"] {
+                assert_eq!(tray_pixels(&bat, Some(key), light).unwrap(), expected(key));
+            }
+        }
+        assert!(tray_pixels(&json!({"case":{"level":99}}), None, true).is_none());
+        assert!(tray_pixels(&json!({}), Some("classic"), false).is_none());
+    }
+
+    #[test]
+    fn headphones_and_one_reporting_earbud_are_distinct() {
+        let solo = json!({"single":{"level":15,"charging":true}});
+        let left = json!({"left":{"level":15,"charging":true}});
+        let pixels = |bat, key| tray_pixels(bat, Some(key), false).unwrap();
+        assert_eq!(pixels(&solo, "dual_bars"), pixels(&solo, "ring"));
+        assert_eq!(pixels(&solo, "grid_dual"), pixels(&solo, "grid"));
+        assert_ne!(pixels(&left, "dual_bars"), pixels(&left, "ring"));
+        assert_eq!(pixels(&left, "ring"), tray_icon::render(tray_icon::index("ring").unwrap(), Some(15), None, true, false));
+    }
+
+    #[test]
+    fn missing_bud_leaves_its_track_unfilled() {
+        for (key, y) in [("dual_bars", 11), ("classic_dual", 13), ("buds_dual", 13)] {
+            for (present, filled_x, empty_x) in [("left", 4, 11), ("right", 11, 4)] {
+                let mut bat = json!({"case": {"level": 5}});
+                bat[present] = json!({"level": 80});
+                let pixels = tray_icon::resolve(&tray_pixels(&bat, Some(key), false).unwrap(), 16);
+                let alpha = |x: usize| pixels[(y * 16 + x) * 4 + 3];
+                assert!(alpha(filled_x) > 180, "{key}: {present} fill");
+                assert!((1..100).contains(&alpha(empty_x)), "{key}: missing side track");
+            }
+        }
+    }
 }
